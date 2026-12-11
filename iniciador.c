@@ -40,6 +40,11 @@ int main(void) {
     hospital->pacientes_en_espera = 0;
     hospital->alerta_emergencia = 0;
 
+    for (int i = 0; i < MAX_PACIENTES; i++) {
+    hospital->pacientes[i].pid = 0;
+    hospital->pacientes[i].estado = ESPERANDO;
+    }
+
     shmdt(hospital); /* Desenlazamos tras inicializar */
 
     /* 3. Crear Cola de Mensajes (P7) */
