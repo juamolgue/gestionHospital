@@ -19,26 +19,33 @@ int main(int argc, char *argv[]) {
     printf("[GENERADOR] Iniciando simulacion con %d pacientes...\n", num_pacientes);
 
     for (int i = 0; i < num_pacientes; i++) {
-        pid_t pid = fork();
 
-        if (pid == -1) {
-            perror("Error en fork");
-            exit(EXIT_FAILURE);
-        } else if (pid == 0) {
-            /* Proceso hijo: muta a ./paciente usando execl (P1) */
-            char str_gravedad[10];
-            int grav = (rand() % 3) + 1; /* Aleatorio entre 1 y 3 */
-            snprintf(str_gravedad, sizeof(str_gravedad), "%d", grav);
+    // Generamos los datos del paciente en el padre
+    int grav = (rand() % 3) + 1;
 
-            const char *sintoma = sintomas[rand() % total_sintomas];
+    char str_gravedad[10];
+    snprintf(str_gravedad, sizeof(str_gravedad), "%d", grav);
 
-            execl("./paciente", "paciente", str_gravedad, sintoma, NULL);
-            perror("Error en execl de paciente");
-            exit(EXIT_FAILURE);
-        }
+    const char *sintoma = sintomas[rand() % total_sintomas];
 
-        /* Pequeña pausa de 1 segundo entre llegadas */
-        sleep(1);
+    // Creamos el proceso hijo
+    pid_t pid = fork();
+
+    if (pid == -1) {
+        perror("Error en fork");
+        exit(EXIT_FAILURE);
+    }
+    else if (pid == 0) {
+
+        // El hijo ejecuta el programa paciente
+        execl("./paciente", "paciente", str_gravedad, sintoma, NULL);
+
+        perror("Error en execl de paciente");
+        exit(EXIT_FAILURE);
+    }
+
+    sleep(1);
+    
     }
 
     /* El proceso padre espera a que todos los hijos terminen (P1) */

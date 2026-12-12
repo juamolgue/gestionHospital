@@ -1,92 +1,230 @@
+
 #include "comun.h"
 
-/* Variable global volátil para manejar señales de forma segura (P2) */
-volatile sig_atomic_t estado_paciente = 0; 
-/* 0 = esperando, 1 = atendido (SIGUSR1), 2 = cansado de esperar (SIGALRM) */
+/* Estados de las señales recibidas */
+#define SENAL_ATENDIDO  1
+#define SENAL_TIMEOUT   2
+#define SENAL_INICIO    4
 
+volatile sig_atomic_t senales_recibidas = 0;
+
+/* Manejador de señales */
 void manejador_senales(int sig) {
     if (sig == SIGUSR1) {
-        estado_paciente = 1;
+        senales_recibidas |= SENAL_ATENDIDO;
     } else if (sig == SIGALRM) {
-        estado_paciente = 2;
+        senales_recibidas |= SENAL_TIMEOUT;
+    } else if (sig == SIGUSR2) {
+        senales_recibidas |= SENAL_INICIO;
     }
 }
 
+
+
 int main(int argc, char *argv[]) {
+
     if (argc < 3) {
-        fprintf(stderr, "Uso: %s <gravedad (1=Critico, 2=Urgente, 3=Leve)> <sintoma>\n", argv[0]);
+        fprintf(stderr,
+                "Uso: %s <gravedad (1=Critico, 2=Urgente, 3=Leve)> <sintoma>\n",
+                argv[0]);
         exit(EXIT_FAILURE);
     }
 
     int gravedad = atoi(argv[1]);
+
     if (gravedad < PRIO_CRITICO || gravedad > PRIO_LEVE) {
         gravedad = PRIO_LEVE;
     }
 
-    /* 1. Armar señales SIGUSR1 (atendido) y SIGALRM (timeout de espera) (P2) */
+    /* Configurar señales */
     struct sigaction act;
     act.sa_handler = manejador_senales;
     act.sa_flags = 0;
     sigemptyset(&act.sa_mask);
+
     sigaction(SIGUSR1, &act, NULL);
+    sigaction(SIGUSR2, &act, NULL);
     sigaction(SIGALRM, &act, NULL);
 
-    /* 2. Abrir recursos IPC existentes (sin O_CREAT) (P5, P6, P7) */
+
+    /* Abrir semáforo */
     sem_t *mutex = sem_open(SEM_MUTEX, 0);
+
     if (mutex == SEM_FAILED) {
-        perror("[PACIENTE] Error abriendo semáforo (¿ejecutaste ./iniciador?)");
+        perror("[PACIENTE] Error abriendo semáforo");
         exit(EXIT_FAILURE);
     }
 
+    /* Acceder a memoria compartida */
     key_t clave_shm = ftok(RUTA_FTOK, PROJ_SHM);
     int shmid = shmget(clave_shm, sizeof(EstadoHospital), 0);
-    EstadoHospital *hospital = (EstadoHospital *)shmat(shmid, NULL, 0);
 
+    if (shmid == -1) {
+        perror("[PACIENTE] Error accediendo a memoria compartida");
+        sem_close(mutex);
+        exit(EXIT_FAILURE);
+    }
+
+    EstadoHospital *hospital = shmat(shmid, NULL, 0);
+
+    if (hospital == (void *) -1) {
+        perror("[PACIENTE] Error asociando memoria compartida");
+        sem_close(mutex);
+        exit(EXIT_FAILURE);
+    }
+
+    /* Acceder a la cola de mensajes */
     key_t clave_msg = ftok(RUTA_FTOK, PROJ_MSG);
     int msqid = msgget(clave_msg, 0);
 
-    /* 3. Actualizar sala de espera en Memoria Compartida (Exclusión Mutua) */
+    if (msqid == -1) {
+        perror("[PACIENTE] Error accediendo a cola de mensajes");
+        shmdt(hospital);
+        sem_close(mutex);
+        exit(EXIT_FAILURE);
+    }
+
+    pid_t mi_pid = getpid();
+
+    /* Registrar al paciente en memoria compartida */
+    int posicion = -1;
+
     sem_wait(mutex);
-    hospital->pacientes_en_espera++;
+
+    for (int i = 0; i < MAX_PACIENTES; i++) {
+        if (hospital->pacientes[i].pid == 0) {
+            posicion = i;
+            hospital->pacientes[i].pid = mi_pid;
+            hospital->pacientes[i].estado = ESPERANDO;
+            hospital->pacientes_en_espera++;
+            break;
+        }
+    }
+
     int esperando_ahora = hospital->pacientes_en_espera;
+
     sem_post(mutex);
 
-    /* 4. Enviar ficha de triaje a la Cola de Mensajes (P7) */
+    if (posicion == -1) {
+        fprintf(stderr, "[PACIENTE] No hay espacio en el registro de pacientes.\n");
+        shmdt(hospital);
+        sem_close(mutex);
+        exit(EXIT_FAILURE);
+    }
+
+    /* Preparar ficha de triaje */
     MensajePaciente msg;
+
     msg.mtype = gravedad;
-    msg.pid_paciente = getpid();
+    msg.pid_paciente = mi_pid;
     msg.gravedad = gravedad;
+
     strncpy(msg.sintoma, argv[2], MAX_TEXTO - 1);
     msg.sintoma[MAX_TEXTO - 1] = '\0';
 
-    if (msgsnd(msqid, &msg, sizeof(MensajePaciente) - sizeof(long), 0) == -1) {
-        perror("[PACIENTE] Error enviando ficha a triaje");
+    /* Enviar ficha a la cola */
+    if (msgsnd(msqid, &msg,
+               sizeof(MensajePaciente) - sizeof(long), 0) == -1) {
+
+        perror("[PACIENTE] Error enviando ficha");
+
+        sem_wait(mutex);
+
+        hospital->pacientes[posicion].pid = 0;
+        hospital->pacientes[posicion].estado = ESPERANDO;
+
+        if (hospital->pacientes_en_espera > 0) {
+            hospital->pacientes_en_espera--;
+        }
+
+        sem_post(mutex);
+
+        shmdt(hospital);
+        sem_close(mutex);
         exit(EXIT_FAILURE);
     }
 
     printf("[PACIENTE %d] Llega a urgencias (Gravedad: %d, Sintoma: '%s'). En sala: %d\n",
-           getpid(), gravedad, msg.sintoma, esperando_ahora);
+           mi_pid, gravedad, msg.sintoma, esperando_ahora);
 
-    /* 5. Esperar atención médica o timeout de 20 segundos (P2) */
-    alarm(20);
-    while (estado_paciente == 0) {
-        pause(); /* Se suspende hasta recibir SIGUSR1 o SIGALRM */
+
+    /* Esperar atención o timeout */
+    alarm(15);
+
+    int finalizado = 0;
+    int atendido = 0;
+
+    while (!finalizado) {
+
+      /* El paciente ha recibido el alta */
+      if (senales_recibidas & SENAL_ATENDIDO) {
+	alarm(0);
+	atendido = 1;
+	finalizado = 1;
+	continue;
+      }
+
+      /* El médico ha comenzado a atender al paciente */
+      if (senales_recibidas & SENAL_INICIO) {
+	alarm(0);
+	senales_recibidas &= ~SENAL_INICIO;
+      }
+
+      /* Se ha agotado el tiempo de espera */
+      if (senales_recibidas & SENAL_TIMEOUT) {
+
+	alarm(0);
+
+	sem_wait(mutex);
+
+	int estado_actual = hospital->pacientes[posicion].estado;
+
+	if (estado_actual == ESPERANDO) {
+
+	  hospital->pacientes[posicion].estado = ABANDONADO;
+
+	  if (hospital->pacientes_en_espera > 0) {
+	    hospital->pacientes_en_espera--;
+	  }
+
+	  sem_post(mutex);
+
+	  printf("[PACIENTE %d] ¡Tiempo agotado! Se marcha sin ser atendido.\n",
+		 mi_pid);
+
+	  finalizado = 1;
+
+	} else {
+
+	  sem_post(mutex);
+
+	  if (estado_actual == ATENDIENDO) {
+	    senales_recibidas &= ~SENAL_TIMEOUT;
+	  } else if (estado_actual == ABANDONADO) {
+	    finalizado = 1;
+	  }
+	}
+      }
+
+      /*
+       * Comprobar periódicamente las señales.
+       * Si llega una señal durante sleep(), este se interrumpe.
+       */
+      if (!finalizado) {
+	sleep(1);
+      }
     }
-    alarm(0); /* Cancelar alarma pendiente si fue atendido */
 
-    if (estado_paciente == 1) {
-        printf("[PACIENTE %d] Ha sido atendido y recibe el alta. ¡Gracias!\n", getpid());
-    } else {
-        printf("[PACIENTE %d] ¡Tiempo agotado! Se marcha sin ser atendido.\n", getpid());
-        sem_wait(mutex);
-        if (hospital->pacientes_en_espera > 0) {
-            hospital->pacientes_en_espera--;
-        }
-        sem_post(mutex);
+    /* Mostrar resultado si ha recibido atención */
+    if (atendido) {
+      printf("[PACIENTE %d] Ha sido atendido y recibe el alta. ¡Gracias!\n",
+	     mi_pid);
     }
 
-    /* 6. Limpieza local de descriptores del proceso */
+
+    /* Liberar recursos locales */
     shmdt(hospital);
     sem_close(mutex);
+
     return 0;
 }

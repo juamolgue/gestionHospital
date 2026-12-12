@@ -5,6 +5,7 @@
 #include <time.h>
 #include <errno.h>
 
+
 #define DIR_HISTORIAL "historial_urgencias"
 #define FICHERO_ALTAS "historial_urgencias/registro_altas.txt"
 
@@ -75,6 +76,16 @@ void registrar_alta_mmap(int id_medico, MensajePaciente *pac, int uso_quirofano)
     munmap(mapa, tam_nuevo);
 }
 
+int buscar_paciente(EstadoHospital *hospital, pid_t pid) {
+    for (int i = 0; i < MAX_PACIENTES; i++) {
+        if (hospital->pacientes[i].pid == pid) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
 /* Rutina ejecutada por cada hilo médico (P4) */
 void *rutina_medico(void *arg) {
     int id_medico = *((int *)arg);
@@ -99,15 +110,44 @@ void *rutina_medico(void *arg) {
             sleep(1);
             continue;
         }
+	/* Comprobar si el paciente sigue esperando */
+	sem_wait(mutex);
 
-        /* 2. Reservar un Box de atención (Semáforo contador, P5) */
+	int posicion = buscar_paciente(hospital, msg.pid_paciente);
+
+	if (posicion == -1 ||
+	    hospital->pacientes[posicion].estado != ESPERANDO) {
+
+	  if (posicion != -1 &&
+	      hospital->pacientes[posicion].estado == ABANDONADO) {
+
+	    hospital->pacientes[posicion].pid = 0;
+	    hospital->pacientes[posicion].estado = ESPERANDO;
+	  }
+
+	  sem_post(mutex);
+
+	  printf("[MEDICO %d] El paciente %d ya no está esperando. Se descarta su mensaje.\n",
+		 id_medico, msg.pid_paciente);
+
+	  continue;
+	}
+
+	/* El médico reclama al paciente */
+	hospital->pacientes[posicion].estado = ATENDIENDO;
+	hospital->pacientes_en_espera--;
+
+	sem_post(mutex);
+
+	/* Comunicar al paciente que comienza la atención */
+	kill(msg.pid_paciente, SIGUSR2);
+
+	/* 2. Reservar un Box de atención (Semáforo contador, P5) */
+	/* Comprobar si el paciente sigue existiendo */
         sem_wait(boxes);
 
         sem_wait(mutex);
         hospital->boxes_libres--;
-        if (hospital->pacientes_en_espera > 0) {
-            hospital->pacientes_en_espera--;
-        }
         int boxes_disp = hospital->boxes_libres;
         sem_post(mutex);
 
@@ -126,7 +166,7 @@ void *rutina_medico(void *arg) {
 
             printf("[MEDICO %d] Operando en quirofano a Paciente %d...\n",
                    id_medico, msg.pid_paciente);
-            sleep(3); /* Simulación de cirugía */
+            sleep(5); /* Simulación de cirugía */
 
             sem_wait(mutex);
             hospital->quirofanos_libres++;
@@ -136,21 +176,38 @@ void *rutina_medico(void *arg) {
         } else {
             printf("[MEDICO %d] Atendiendo en Box (libres: %d) a Paciente %d [Gravedad %d: %s]\n",
                    id_medico, boxes_disp, msg.pid_paciente, msg.gravedad, msg.sintoma);
-            sleep(2); /* Simulación de consulta */
+            sleep(3); /* Simulación de consulta */
         }
 
         /* 4. Notificar al proceso Paciente que ha sido atendido mediante señal (P2) */
-        if (kill(msg.pid_paciente, SIGUSR1) == -1) {
-            printf("[MEDICO %d] Aviso: El paciente %d ya se habia marchado por timeout.\n",
-                   id_medico, msg.pid_paciente);
-        } else {
-            /* 5. Actualizar estadísticas y guardar historial con mmap en exclusión mutua */
-            sem_wait(mutex);
-            hospital->pacientes_atendidos++;
-            registrar_alta_mmap(id_medico, &msg, uso_quirofano);
-            sem_post(mutex);
-        }
+	if (kill(msg.pid_paciente, SIGUSR1) == -1) {
 
+	  printf("[MEDICO %d] No se pudo notificar el alta al paciente %d.\n",
+		 id_medico, msg.pid_paciente);
+	}
+
+	else {
+
+	  sem_wait(mutex);
+
+	  hospital->pacientes_atendidos++;
+
+	  registrar_alta_mmap(id_medico, &msg, uso_quirofano);
+
+	  sem_post(mutex);
+	}
+
+	/* Liberar el registro del paciente */
+	sem_wait(mutex);
+
+	posicion = buscar_paciente(hospital, msg.pid_paciente);
+
+	if (posicion != -1) {
+	  hospital->pacientes[posicion].pid = 0;
+	  hospital->pacientes[posicion].estado = ESPERANDO;
+	}
+
+	sem_post(mutex);
         /* 6. Liberar el Box */
         sem_wait(mutex);
         hospital->boxes_libres++;
