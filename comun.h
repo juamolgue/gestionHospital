@@ -15,7 +15,7 @@
 #include <string.h>
 
 /* Parámetros de configuración del hospital */
-#define NUM_BOXES 3          /* Camas de atención simultánea */
+#define NUM_BOXES 3          /* Consultas de atención simultánea */
 #define NUM_QUIROFANOS 1     /* Recurso crítico exclusivo */
 #define MAX_TEXTO 100
 

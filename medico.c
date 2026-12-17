@@ -9,10 +9,10 @@
 #define DIR_HISTORIAL "historial_urgencias"
 #define FICHERO_ALTAS "historial_urgencias/registro_altas.txt"
 
-/* Bandera global para finalizar el turno limpiamente al recibir SIGINT */
+/*Variable para finalizar el turno al recibir SIGINT */
 volatile sig_atomic_t fin_turno = 0;
 
-/* Recursos globales compartidos entre los hilos médicos del mismo proceso (Tema 2) */
+/* Recursos compartidos entre los hilos médicos del mismo proceso (Tema 2) */
 int msqid;
 EstadoHospital *hospital;
 sem_t *mutex, *boxes, *quirofano;
@@ -143,7 +143,7 @@ void *rutina_medico(void *arg) {
 	kill(msg.pid_paciente, SIGUSR2);
 
 	/* 2. Reservar un Box de atención (Semáforo contador, P5) */
-	/* Comprobar si el paciente sigue existiendo */
+  
         sem_wait(boxes);
 
         sem_wait(mutex);
