@@ -10,7 +10,7 @@ gcc -Wall paciente.c  -o paciente  -pthread || exit 1
 gcc -Wall generador.c -o generador          || exit 1
 gcc -Wall medico.c    -o medico    -pthread || exit 1
 
-echo "=== 2. Inicializando recursos IPC del Kernel ==="
+echo "=== 2. Inicializando recursos IPC ==="
 ./limpiador > /dev/null 2>&1
 ./iniciador
 
